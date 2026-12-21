@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <?!= include('Styles') ?>
+  <style>
+    .entry { display: grid; gap: 12px; position: relative; }
+    .entry-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .entry-head strong { font-family: var(--display); }
+    .photo-drop {
+      display: grid; place-items: center; min-height: 150px; border: 2px dashed var(--line);
+      border-radius: 10px; cursor: pointer; color: var(--muted); text-align: center; padding: 12px;
+      overflow: hidden; background: var(--bg);
+    }
+    .photo-drop img { max-height: 260px; max-width: 100%; border-radius: 8px; display: block; }
+    .photo-drop input { display: none; }
+    .pts { font: 800 1.4rem/1 var(--display); color: var(--gold); }
+    .pts small { font: 500 .8rem var(--body); color: var(--muted); }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+    .total { font-weight: 600; }
+    .entry.done { opacity: .55; }
+    .entry .state { font-size: .85rem; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <header class="bar"><div class="bar-inner">
+    <h1><?= eventName ?> <span>·</span> Submit</h1>
+  </div></header>
+
+  <main>
+    <div id="loading" class="card"><p class="hint">Loading the hunt…</p></div>
+    <div id="closed" class="card" hidden><h2>Submissions are closed</h2><p class="hint">The commissioner will announce the results.</p></div>
+
+    <form id="form" hidden novalidate>
+      <section class="card" style="display:grid;gap:12px">
+        <div>
+          <h2>Who's submitting?</h2>
+          <p class="hint">Add as many photos as you want below, then send them all together. Good luck!</p>
+        </div>
+        <div class="row">
+          <label>Your name <input id="name" type="text" autocomplete="name" required></label>
+          <label>Section <select id="section" required></select></label>
+        </div>
+      </section>
+
+      <div id="entries" style="display:grid;gap:16px;margin-top:16px"></div>
+
+      <div class="actions" style="margin-top:16px">
+        <button type="button" class="btn ghost" id="add">+ Add another photo</button>
+        <span class="total num" id="total"></span>
+      </div>
+      <div id="status" class="msg" hidden style="margin-top:12px"></div>
+      <button type="submit" class="btn gold" id="send" style="width:100%;margin-top:12px;padding:14px">Submit all photos</button>
+    </form>
+  </main>
+
+  <template id="entryTpl">
+    <section class="card entry">
+      <div class="entry-head">
+        <strong class="label">Photo 1</strong>
+        <span class="state"></span>
+        <button type="button" class="btn small ghost remove">Remove</button>
+      </div>
+      <label class="photo-drop">
+        <input type="file" accept="image/*" class="photo">
+        <span class="ph">Tap to add a photo</span>
+      </label>
+      <label>Scavenger hunt category <select class="category"></select></label>
+      <label class="detail-wrap" hidden><span class="detail-label">Detail</span>
+        <select class="detail-select" hidden></select>
+        <input type="text" class="detail">
+      </label>
+      <div class="row">
+        <label>How many of the item are in the photo? <input type="number" class="items" min="1" value="1" inputmode="numeric"></label>
+        <label>How many girls from our dorm are in it? <input type="number" class="girls" min="0" value="1" inputmode="numeric"></label>
+      </div>
+      <div class="pts num">0 <small>points</small></div>
+    </section>
+  </template>
+
+  <script>
+    let CFG = null;
+    const $ = s => document.querySelector(s);
+    const entriesEl = $('#entries');
+
+    // ---- remembered name + section on this phone (convenience only) ----
+    function remember(k, v) { try { localStorage.setItem('hunt_' + k, v); } catch (e) {} }
+    function recall(k) { try { return localStorage.getItem('hunt_' + k) || ''; } catch (e) { return ''; } }
+
+    // Same formula as calcPoints() in Code.gs, so people see the score before sending.
+    function points(cat, items, girls) {
+      if (!cat) return 0;
+      return cat.points * Math.max(1, +items || 1) + cat.perGirl * Math.max(0, +girls || 0);
+    }
+
+    function catByName(n) { return CFG.categories.find(c => c.name === n); }
+
+    // The dropdown list for a detail type ("Major", "Men's dorm"...), or null for a text box.
+    function optionsFor(cat) {
+      const list = cat && CFG.options && CFG.options[cat.detail];
+      return list && list.length ? list : null;
+    }
+    function detailValue(node) {
+      const cat = catByName(node.querySelector('.category').value);
+      return (optionsFor(cat) ? node.querySelector('.detail-select').value : node.querySelector('.detail').value).trim();
+    }
+
+    function addEntry() {
+      if (entriesEl.children.length >= CFG.maxPhotos) {
+        showStatus('You can send up to ' + CFG.maxPhotos + ' photos at once. Submit these first.', 'bad');
+        return;
+      }
+      const node = $('#entryTpl').content.firstElementChild.cloneNode(true);
+      const sel = node.querySelector('.category');
+      sel.innerHTML = '<option value="">Choose…</option>';
+      CFG.categories.forEach(c => {
+        const o = document.createElement('option');
+        o.value = c.name;
+        o.textContent = c.name + ' (' + c.points + ' pts)';
+        sel.appendChild(o);
+      });
+      const update = () => {
+        const cat = catByName(sel.value);
+        const wrap = node.querySelector('.detail-wrap');
+        wrap.hidden = !cat || cat.detail === 'None';
+        if (cat && cat.detail !== 'None') {
+          node.querySelector('.detail-label').textContent =
+            cat.detail === 'Major' ? 'What is their major?' :
+            cat.detail === "Men's dorm" ? "Which men's dorm?" :
+            cat.detail === "Women's dorm" ? "Which women's dorm?" : 'Details';
+          // Swap the text box for a dropdown when the Options tab has a list for this type.
+          const list = optionsFor(cat);
+          const dsel = node.querySelector('.detail-select');
+          dsel.hidden = !list;
+          node.querySelector('.detail').hidden = !!list;
+          if (list && dsel.dataset.type !== cat.detail) {
+            dsel.dataset.type = cat.detail;
+            dsel.innerHTML = '<option value="">Choose…</option>';
+            list.forEach(v => { const o = document.createElement('option'); o.value = o.textContent = v; dsel.appendChild(o); });
+          }
+        }
+        const p = points(cat, node.querySelector('.items').value, node.querySelector('.girls').value);
+        node.querySelector('.pts').firstChild.nodeValue = p + ' ';
+        updateTotal();
+      };
+      sel.addEventListener('change', update);
+      node.querySelector('.items').addEventListener('input', update);
+      node.querySelector('.girls').addEventListener('input', update);
+      node.querySelector('.photo').addEventListener('change', e => loadPhoto(node, e.target.files[0]));
+      node.querySelector('.remove').addEventListener('click', () => {
+        if (entriesEl.children.length === 1) return;
+        node.remove(); relabel(); updateTotal();
+      });
+      entriesEl.appendChild(node);
+      relabel(); update();
+    }
+
+    function relabel() {
+      [...entriesEl.children].forEach((n, i) => {
+        n.querySelector('.label').textContent = 'Photo ' + (i + 1);
+        n.querySelector('.remove').hidden = entriesEl.children.length === 1;
+      });
+    }
+
+    function updateTotal() {
+      let t = 0;
+      [...entriesEl.children].forEach(n => {
+        if (n.classList.contains('done')) return;
+        t += points(catByName(n.querySelector('.category').value), n.querySelector('.items').value, n.querySelector('.girls').value);
+      });
+      const count = [...entriesEl.children].filter(n => !n.classList.contains('done')).length;
+      $('#total').textContent = count + (count === 1 ? ' photo' : ' photos') + ' · ' + t + ' pts';
+    }
+
+    // Shrink photos to max 1600px before upload: faster on phones and saves Drive space.
+    function loadPhoto(node, file) {
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          const max = 1600;
+          const scale = Math.min(1, max / Math.max(img.width, img.height));
+          const c = document.createElement('canvas');
+          c.width = Math.round(img.width * scale);
+          c.height = Math.round(img.height * scale);
+          c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+          node.dataset.photo = c.toDataURL('image/jpeg', 0.82);
+          const drop = node.querySelector('.photo-drop');
+          drop.querySelector('.ph').hidden = true;
+          let prev = drop.querySelector('img');
+          if (!prev) { prev = document.createElement('img'); drop.appendChild(prev); }
+          prev.src = node.dataset.photo;
+          prev.alt = 'Selected photo';
+        };
+        img.onerror = () => showStatus("That file couldn't be opened as a photo. Try a JPG or PNG.", 'bad');
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    }
+
+    function showStatus(text, kind) {
+      const s = $('#status');
+      s.textContent = text; s.className = 'msg ' + kind; s.hidden = false;
+    }
+
+    function run(fn, ...args) {
+      return new Promise((resolve, reject) =>
+        google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[fn](...args));
+    }
+
+    async function submitAll(ev) {
+      ev.preventDefault();
+      const name = $('#name').value.trim();
+      const section = $('#section').value;
+      if (!name || !section) return showStatus('Add your name and section at the top.', 'bad');
+
+      const pending = [...entriesEl.children].filter(n => !n.classList.contains('done'));
+      for (const [i, n] of pending.entries()) {
+        const cat = catByName(n.querySelector('.category').value);
+        const label = n.querySelector('.label').textContent;
+        if (!n.dataset.photo) return showStatus(label + ' needs a photo.', 'bad');
+        if (!cat) return showStatus(label + ' needs a category.', 'bad');
+        if (cat.detail !== 'None' && !detailValue(n))
+          return showStatus(label + ': ' + (optionsFor(cat) ? 'choose' : 'fill in') + ' the ' + cat.detail.toLowerCase() + '.', 'bad');
+      }
+      remember('name', name); remember('section', section);
+
+      $('#send').disabled = true; $('#add').disabled = true;
+      let ok = 0, failed = 0, pts = 0;
+      for (const [i, n] of pending.entries()) {
+        showStatus('Uploading ' + (i + 1) + ' of ' + pending.length + '…', 'ok');
+        const st = n.querySelector('.state');
+        st.textContent = 'Uploading…';
+        try {
+          const res = await run('submitEntry', {
+            name, section,
+            category: n.querySelector('.category').value,
+            detail: catByName(n.querySelector('.category').value).detail === 'None' ? '' : detailValue(n),
+            itemCount: n.querySelector('.items').value,
+            girlsCount: n.querySelector('.girls').value,
+            photoData: n.dataset.photo,
+            photoType: 'image/jpeg',
+          });
+          ok++; pts += res.points;
+          n.classList.add('done'); st.textContent = '✓ Sent'; st.style.color = 'var(--ok)';
+          n.querySelector('.remove').hidden = true;
+          n.querySelectorAll('input,select').forEach(x => x.disabled = true);
+        } catch (err) {
+          failed++; st.textContent = 'Not sent: ' + (err.message || err); st.style.color = 'var(--bad)';
+        }
+      }
+      $('#send').disabled = false; $('#add').disabled = false;
+      if (failed) {
+        showStatus(ok + ' sent, ' + failed + ' not sent. Fix the ones marked "Not sent" and press Submit again.', 'bad');
+      } else {
+        showStatus('All ' + ok + ' sent for ' + section + ' (' + pts + ' pts). Nice work!', 'ok');
+        entriesEl.innerHTML = ''; addEntry();
+      }
+      updateTotal();
+    }
+
+    run('getFormConfig').then(cfg => {
+      CFG = cfg;
+      $('#loading').hidden = true;
+      if (!cfg.open) { $('#closed').hidden = false; return; }
+      const sec = $('#section');
+      sec.innerHTML = '<option value="">Choose…</option>';
+      cfg.sections.forEach(s => { const o = document.createElement('option'); o.value = o.textContent = s; sec.appendChild(o); });
+      $('#name').value = recall('name');
+      if (cfg.sections.includes(recall('section'))) sec.value = recall('section');
+      $('#form').hidden = false;
+      addEntry();
+    }).catch(err => {
+      $('#loading').innerHTML = '';
+      const p = document.createElement('p'); p.className = 'msg bad';
+      p.textContent = "The hunt couldn't load: " + (err.message || err);
+      $('#loading').appendChild(p);
+    });
+
+    $('#add').addEventListener('click', addEntry);
+    $('#form').addEventListener('submit', submitAll);
+  </script>
+</body>
+</html>
