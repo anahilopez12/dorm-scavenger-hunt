@@ -1,0 +1,345 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <?!= include('Styles') ?>
+  <style>
+    .bar-inner { max-width: 1180px; }
+    .summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+    .summary .s { background: var(--bg); border-radius: 10px; padding: 10px 12px; }
+    .summary .s b { display: block; font: 800 1.3rem var(--display); }
+    .summary .s span { color: var(--muted); font-size: .82rem; }
+    .filters { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); align-items: end; }
+    .check { display: flex; gap: 8px; align-items: center; font-weight: 500; }
+    .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); }
+    .e { display: grid; gap: 10px; padding: 12px; align-content: start; }
+    .e.Rejected { opacity: .6; }
+    .thumb { aspect-ratio: 4 / 3; max-width: 100%; background: var(--bg); border-radius: 8px; display: grid; place-items: center; overflow: hidden; color: var(--muted); font-size: .85rem; cursor: zoom-in; }
+    .thumb img { width: 100%; height: 100%; object-fit: cover; }
+    .e-top { display: flex; justify-content: space-between; gap: 8px; align-items: start; }
+    .e-top .cat { font-weight: 700; }
+    .e-top .pts { font: 800 1.3rem var(--display); color: var(--gold); white-space: nowrap; }
+    .e dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 0; font-size: .86rem; }
+    .e dt { color: var(--muted); }
+    .e dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+    .e .btns { display: flex; gap: 6px; flex-wrap: wrap; }
+    .edit { display: grid; gap: 8px; border-top: 1px solid var(--line); padding-top: 10px; }
+    .bulk { position: sticky; bottom: 0; background: var(--navy); color: #fff; padding: 10px 16px; display: flex; gap: 10px; align-items: center; justify-content: space-between; flex-wrap: wrap; border-radius: 10px; }
+    .lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.85); display: grid; place-items: center; padding: 20px; z-index: 50; cursor: zoom-out; }
+    .lightbox img { max-width: 100%; max-height: 100%; border-radius: 8px; }
+    .confirm { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <header class="bar"><div class="bar-inner">
+    <h1><?= eventName ?> <span>·</span> Commissioner</h1>
+    <nav>
+      <a href="<?= appUrl ?>">Submit</a>
+      <a href="<?= appUrl ?>?page=scoreboard">Scoreboard</a>
+      <a id="sheetLink" href="#" target="_blank" rel="noopener">Open spreadsheet</a>
+    </nav>
+  </div></header>
+
+  <main class="wide">
+    <div id="gate" class="card"><p class="hint">Checking access…</p></div>
+
+    <div id="app" hidden style="display:grid;gap:16px">
+      <section class="card" style="display:grid;gap:12px">
+        <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center">
+          <h2>Standings</h2>
+          <div class="confirm" id="recalcBox">
+            <button class="btn small ghost" id="refresh">Refresh</button>
+            <button class="btn small ghost" id="recalc">Recalculate all points</button>
+          </div>
+        </div>
+        <div class="summary" id="summary"></div>
+        <p class="hint" id="counts"></p>
+      </section>
+
+      <section class="card filters">
+        <label>Status
+          <select id="fStatus">
+            <option value="Pending">Pending review</option>
+            <option value="">All</option>
+            <option value="Approved">Approved</option>
+            <option value="Rejected">Rejected</option>
+          </select>
+        </label>
+        <label>Section <select id="fSection"><option value="">All sections</option></select></label>
+        <label>Category <select id="fCategory"><option value="">All categories</option></select></label>
+        <label>Search <input type="text" id="fSearch" placeholder="Name, detail, ID…"></label>
+        <label class="check"><input type="checkbox" id="fDup"> Possible repeats only</label>
+      </section>
+
+      <div class="grid" id="grid"></div>
+      <p class="hint" id="empty" hidden>No entries match these filters.</p>
+
+      <div class="bulk" id="bulk" hidden>
+        <span id="bulkCount"></span>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn small ok" data-bulk="Approved">Approve selected</button>
+          <button class="btn small bad" data-bulk="Rejected">Reject selected</button>
+          <button class="btn small ghost" style="color:#fff;border-color:#ffffff55" id="bulkClear">Clear</button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <div class="lightbox" id="lightbox" hidden><img alt="Full size photo"></div>
+
+  <script>
+    let DATA = null;
+    const selected = new Set();
+    const photoCache = {};
+    const $ = s => document.querySelector(s);
+
+    function run(fn, ...args) {
+      return new Promise((res, rej) => google.script.run.withSuccessHandler(res).withFailureHandler(rej)[fn](...args));
+    }
+    function el(tag, cls, text) {
+      const n = document.createElement(tag);
+      if (cls) n.className = cls;
+      if (text !== undefined) n.textContent = text;
+      return n;
+    }
+    function fmtTime(iso) {
+      const d = new Date(iso);
+      return isNaN(d) ? iso : d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    }
+
+    // ---- photos load lazily, three at a time ----
+    const queue = []; let active = 0;
+    function queuePhoto(photoId, box) {
+      if (photoCache[photoId]) return showPhoto(box, photoCache[photoId]);
+      queue.push([photoId, box]); pump();
+    }
+    function pump() {
+      while (active < 3 && queue.length) {
+        const [id, box] = queue.shift(); active++;
+        run('getPhoto', id).then(url => { photoCache[id] = url; showPhoto(box, url); })
+          .catch(() => { box.textContent = 'Photo unavailable'; })
+          .finally(() => { active--; pump(); });
+      }
+    }
+    function showPhoto(box, url) {
+      box.textContent = '';
+      const img = el('img'); img.src = url; img.alt = 'Submitted photo';
+      box.appendChild(img);
+    }
+    const io = new IntersectionObserver(items => items.forEach(it => {
+      if (it.isIntersecting) { io.unobserve(it.target); queuePhoto(it.target.dataset.photo, it.target); }
+    }), { rootMargin: '300px' });
+
+    // ---- render ----
+    function setData(d) {
+      DATA = d;
+      const fill = (sel, items) => {
+        const keep = sel.value;
+        sel.length = 1;
+        items.forEach(v => { const o = el('option'); o.value = o.textContent = v; sel.appendChild(o); });
+        sel.value = keep;
+      };
+      fill($('#fSection'), d.sections);
+      fill($('#fCategory'), d.categories.map(c => c.name));
+      drawSummary(); drawGrid();
+    }
+
+    function drawSummary() {
+      const box = $('#summary'); box.innerHTML = '';
+      DATA.scoreboard.standings.forEach((s, i) => {
+        const c = el('div', 's');
+        c.appendChild(el('b', 'num', s.points));
+        c.appendChild(el('span', '', (i + 1) + '. ' + s.section + ' · ' + s.entries + ' photos'));
+        box.appendChild(c);
+      });
+      const n = st => DATA.entries.filter(e => e.status === st).length;
+      $('#counts').textContent = DATA.entries.length + ' entries · ' + n('Pending') + ' pending · ' +
+        n('Approved') + ' approved · ' + n('Rejected') + ' rejected. Scoreboard counts: ' +
+        (DATA.settings['Scoreboard counts'] || 'All except rejected') + '.';
+    }
+
+    function filtered() {
+      const st = $('#fStatus').value, sec = $('#fSection').value, cat = $('#fCategory').value;
+      const q = $('#fSearch').value.trim().toLowerCase(), dup = $('#fDup').checked;
+      return DATA.entries.filter(e =>
+        (!st || e.status === st) && (!sec || e.section === sec) && (!cat || e.category === cat) &&
+        (!dup || e.possibleDuplicate) &&
+        (!q || [e.name, e.email, e.detail, e.id, e.note].join(' ').toLowerCase().includes(q)));
+    }
+
+    function drawGrid() {
+      const grid = $('#grid'); grid.innerHTML = '';
+      const list = filtered();
+      $('#empty').hidden = list.length > 0;
+      list.forEach(e => grid.appendChild(card(e)));
+      drawBulk();
+    }
+
+    function card(e) {
+      const c = el('article', 'card e ' + e.status);
+
+      const thumb = el('div', 'thumb', 'Loading photo…');
+      thumb.dataset.photo = e.photoId;
+      thumb.addEventListener('click', () => {
+        if (!photoCache[e.photoId]) return;
+        $('#lightbox img').src = photoCache[e.photoId]; $('#lightbox').hidden = false;
+      });
+      io.observe(thumb);
+      c.appendChild(thumb);
+
+      const top = el('div', 'e-top');
+      const left = el('div');
+      left.appendChild(el('div', 'cat', e.category));
+      const pills = el('div'); pills.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin-top:4px';
+      pills.appendChild(el('span', 'pill ' + e.status, e.status));
+      if (e.possibleDuplicate) pills.appendChild(el('span', 'pill dup', 'Possible repeat'));
+      left.appendChild(pills);
+      top.append(left, el('div', 'pts num', e.points + ' pts'));
+      c.appendChild(top);
+
+      const dl = el('dl');
+      const row = (k, v) => { if (v === '' || v === undefined) return; dl.append(el('dt', '', k), el('dd', '', v)); };
+      row('Section', e.section);
+      row('By', e.name + (e.email ? ' (' + e.email + ')' : ''));
+      row('Detail', e.detail);
+      row('Item count', String(e.itemCount));
+      row('Girls', String(e.girlsCount));
+      row('Sent', fmtTime(e.submitted));
+      row('Note', e.note);
+      row('ID', e.id);
+      c.appendChild(dl);
+
+      const btns = el('div', 'btns');
+      const sel = el('label', 'check'); const cb = el('input'); cb.type = 'checkbox'; cb.checked = selected.has(e.id);
+      cb.addEventListener('change', () => { cb.checked ? selected.add(e.id) : selected.delete(e.id); drawBulk(); });
+      sel.append(cb, document.createTextNode('Select'));
+      const approve = el('button', 'btn small ok', 'Approve');
+      const reject = el('button', 'btn small bad', 'Reject');
+      const edit = el('button', 'btn small ghost', 'Edit');
+      approve.disabled = e.status === 'Approved'; reject.disabled = e.status === 'Rejected';
+      approve.onclick = () => save(e.id, { status: 'Approved' }, approve);
+      reject.onclick = () => save(e.id, { status: 'Rejected' }, reject);
+      edit.onclick = () => { form.hidden = !form.hidden; };
+      btns.append(approve, reject, edit, sel);
+      if (e.status !== 'Pending') {
+        const undo = el('button', 'btn small ghost', 'Back to pending');
+        undo.onclick = () => save(e.id, { status: 'Pending' }, undo);
+        btns.appendChild(undo);
+      }
+      c.appendChild(btns);
+
+      // Inline edit form
+      const form = el('form', 'edit'); form.hidden = true;
+      const field = (label, input) => { const l = el('label', '', label); l.appendChild(input); return l; };
+      const catSel = el('select');
+      DATA.categories.forEach(k => { const o = el('option'); o.value = o.textContent = k.name; catSel.appendChild(o); });
+      catSel.value = e.category;
+      // Detail: dropdown when the category's type has a list on the Options tab, text box otherwise.
+      const detWrap = el('div');
+      let det;
+      const drawDetail = () => {
+        const cat = DATA.categories.find(k => k.name === catSel.value);
+        const list = cat && DATA.options && DATA.options[cat.detail];
+        const keep = det ? det.value : e.detail;
+        detWrap.innerHTML = '';
+        if (list && list.length) {
+          det = el('select');
+          det.appendChild(el('option', '', '(none)')).value = '';
+          // Keep an old value that isn't on the list so it isn't silently lost.
+          if (keep && list.indexOf(keep) < 0) det.appendChild(el('option', '', keep + ' (not on list)')).value = keep;
+          list.forEach(v => { const o = el('option', '', v); o.value = v; det.appendChild(o); });
+        } else {
+          det = el('input'); det.type = 'text';
+        }
+        det.value = keep;
+        detWrap.appendChild(det);
+      };
+      drawDetail();
+      catSel.addEventListener('change', drawDetail);
+      const items = el('input'); items.type = 'number'; items.min = 1; items.value = e.itemCount;
+      const girls = el('input'); girls.type = 'number'; girls.min = 0; girls.value = e.girlsCount;
+      const pts = el('input'); pts.type = 'number'; pts.placeholder = 'Leave blank to auto-calculate';
+      const note = el('input'); note.type = 'text'; note.value = e.note; note.placeholder = 'Why you changed or rejected it';
+      const r1 = el('div', 'row'); r1.append(field('Category', catSel), field('Detail', detWrap));
+      const r2 = el('div', 'row'); r2.append(field('Item count', items), field('Girls', girls), field('Points override', pts));
+      const saveBtn = el('button', 'btn small primary', 'Save changes'); saveBtn.type = 'submit';
+      form.append(r1, r2, field('Note', note), saveBtn);
+      form.addEventListener('submit', ev => {
+        ev.preventDefault();
+        save(e.id, { category: catSel.value, detail: det.value, itemCount: items.value, girlsCount: girls.value, points: pts.value, note: note.value }, saveBtn);
+      });
+      c.appendChild(form);
+      return c;
+    }
+
+    function drawBulk() {
+      [...selected].forEach(id => { if (!DATA.entries.some(e => e.id === id)) selected.delete(id); });
+      $('#bulk').hidden = selected.size === 0;
+      $('#bulkCount').textContent = selected.size + ' selected';
+    }
+
+    function save(id, fields, btn) {
+      if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+      run('updateEntry', id, fields).then(setData).catch(err => {
+        if (btn) { btn.disabled = false; btn.textContent = 'Try again'; }
+        flash("Couldn't save: " + (err.message || err));
+      });
+    }
+
+    function flash(text) {
+      const m = el('div', 'msg bad', text);
+      $('#app').prepend(m); setTimeout(() => m.remove(), 6000);
+    }
+
+    // ---- wire up ----
+    ['#fStatus', '#fSection', '#fCategory', '#fDup'].forEach(s => $(s).addEventListener('change', drawGrid));
+    $('#fSearch').addEventListener('input', drawGrid);
+    $('#bulkClear').addEventListener('click', () => { selected.clear(); drawGrid(); });
+    document.querySelectorAll('[data-bulk]').forEach(b => b.addEventListener('click', () => {
+      b.disabled = true;
+      run('bulkStatus', [...selected], b.dataset.bulk).then(d => { selected.clear(); setData(d); })
+        .catch(err => flash(err.message || err)).finally(() => { b.disabled = false; });
+    }));
+    $('#lightbox').addEventListener('click', () => { $('#lightbox').hidden = true; });
+
+    // Recalculate asks for a second click instead of a popup dialog.
+    function onRefresh() {
+      run('getAdminData').then(setData).catch(err => flash(err.message || err));
+    }
+    function onRecalc() {
+      const box = $('#recalcBox');
+      const keep = box.innerHTML;
+      box.innerHTML = '';
+      box.append(el('span', 'hint', 'Re-score every entry from the Categories tab? Manual point overrides will be replaced.'));
+      const yes = el('button', 'btn small gold', 'Yes, recalculate');
+      const no = el('button', 'btn small ghost', 'Cancel');
+      box.append(yes, no);
+      const restore = () => { box.innerHTML = keep; wireTop(); };
+      no.onclick = restore;
+      yes.onclick = () => { yes.disabled = true; yes.textContent = 'Working…';
+        run('recalculateAll').then(d => { setData(d); restore(); }).catch(err => { flash(err.message || err); restore(); }); };
+    }
+    function wireTop() {
+      $('#refresh').addEventListener('click', onRefresh);
+      $('#recalc').addEventListener('click', onRecalc);
+    }
+    wireTop();
+
+    run('amIAdmin').then(me => {
+      if (!me.admin) {
+        $('#gate').innerHTML = '';
+        $('#gate').append(el('h2', '', 'Commissioner only'),
+          el('p', 'hint', (me.email || 'This account') + " isn't on the admin list. Ask the commissioner to add your email in the Settings tab."));
+        return;
+      }
+      $('#gate').hidden = true; $('#app').hidden = false;
+      run('getSheetUrl').then(u => { $('#sheetLink').href = u; });
+      return run('getAdminData').then(setData);
+    }).catch(err => {
+      $('#gate').innerHTML = '';
+      $('#gate').append(el('p', 'msg bad', "Couldn't load: " + (err.message || err)));
+    });
+    setInterval(() => { if (DATA && !document.querySelector('.edit:not([hidden])')) run('getAdminData').then(setData).catch(() => {}); }, 60000);
+  </script>
+</body>
+</html>
