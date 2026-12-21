@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <?!= include('Styles') ?>
+  <style>
+    .board { display: grid; gap: 10px; }
+    .team { display: grid; grid-template-columns: 2.2rem 1fr auto; gap: 12px; align-items: center; }
+    .rank { font: 800 1.3rem var(--display); color: var(--muted); text-align: center; }
+    .team.first .rank { color: var(--gold); }
+    .name { font-weight: 600; min-width: 0; }
+    .track { height: 10px; border-radius: 999px; background: var(--bg); margin-top: 6px; overflow: hidden; }
+    .fill { height: 100%; border-radius: 999px; background: var(--navy); transition: width .6s ease; }
+    .team.first .fill { background: var(--gold); }
+    .score { font: 800 1.4rem var(--display); text-align: right; }
+    .score small { display: block; font: 500 .75rem var(--body); color: var(--muted); }
+    .meta { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+    @media (prefers-color-scheme: dark) { .fill { background: #5677a8; } }
+  </style>
+</head>
+<body>
+  <header class="bar"><div class="bar-inner">
+    <h1><?= eventName ?> <span>·</span> Scoreboard</h1>
+    <nav><a href="<?= appUrl ?>">Submit</a><a class="on" href="<?= appUrl ?>?page=scoreboard">Scoreboard</a><a href="<?= appUrl ?>?page=admin">Commissioner</a></nav>
+  </div></header>
+  <main>
+    <section class="card">
+      <div class="meta"><h2>Standings</h2><p class="hint" id="updated">Loading…</p></div>
+      <div class="board" id="board" style="margin-top:12px"></div>
+    </section>
+    <p class="hint" id="mode"></p>
+  </main>
+  <script>
+    function load() {
+      google.script.run.withSuccessHandler(draw).withFailureHandler(err => {
+        const msg = String(err.message || err);
+        if (/commissioner/i.test(msg)) {
+          // Not an admin: the standings stay secret.
+          clearInterval(timer);
+          document.querySelector('main').innerHTML =
+            '<section class="card"><h2>The standings are a secret</h2>' +
+            '<p class="hint">The commissioner will reveal the results at the end of the hunt.</p></section>';
+          return;
+        }
+        document.getElementById('updated').textContent = "Couldn't refresh: " + msg;
+      }).getScoreboard();
+    }
+    function draw(d) {
+      const board = document.getElementById('board');
+      board.innerHTML = '';
+      const top = Math.max(1, ...d.standings.map(s => s.points));
+      d.standings.forEach((s, i) => {
+        const row = document.createElement('div');
+        row.className = 'team' + (i === 0 && s.points > 0 ? ' first' : '');
+        const rank = document.createElement('div'); rank.className = 'rank num'; rank.textContent = i + 1;
+        const mid = document.createElement('div'); mid.className = 'name';
+        mid.textContent = s.section;
+        const track = document.createElement('div'); track.className = 'track';
+        const fill = document.createElement('div'); fill.className = 'fill'; fill.style.width = (s.points / top * 100) + '%';
+        track.appendChild(fill); mid.appendChild(track);
+        const score = document.createElement('div'); score.className = 'score num';
+        score.textContent = s.points;
+        const sm = document.createElement('small'); sm.textContent = s.entries + (s.entries === 1 ? ' photo' : ' photos');
+        score.appendChild(sm);
+        row.append(rank, mid, score);
+        board.appendChild(row);
+      });
+      document.getElementById('updated').textContent = 'Updated ' + new Date(d.updated).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+      document.getElementById('mode').textContent = /approved only/i.test(d.mode)
+        ? 'Only photos the commissioner has approved are counted.'
+        : 'Counts every photo the commissioner has not rejected. Refreshes every 30 seconds.';
+    }
+    const timer = setInterval(load, 30000);
+    load();
+  </script>
+</body>
+</html>
+
